@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cost per success: LLM coding agents</title>
+<style>
+  :root { --bg:#0a0908; --card:#141210; --line:#35301f; --gold:#e3b75a; --text:#eee8da; --muted:#a29a87; --bad:#ef8a73; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 system-ui,sans-serif; }
+  main { max-width:860px; margin:0 auto; padding:32px 16px 48px; }
+  h1 { color:var(--gold); font-size:1.8rem; margin:0 0 8px; }
+  h2 { font-size:1.1rem; color:var(--gold); margin:0 0 12px; }
+  p { margin:0 0 16px; }
+  a { color:var(--gold); }
+  .muted, small { color:var(--muted); font-size:.85rem; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:16px; }
+  .box { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin-bottom:16px; }
+  .cards .box { margin:0; }
+  label { display:flex; justify-content:space-between; align-items:center; gap:12px; margin:8px 0; }
+  input { width:120px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 8px; font:inherit; text-align:right; }
+  input:focus { outline:2px solid var(--gold); }
+  input:invalid { border-color:var(--bad); }
+  .tag { display:inline-block; border:1px solid var(--gold); color:var(--gold); border-radius:4px; padding:0 6px; font-size:.7rem; font-weight:700; letter-spacing:.05em; }
+  dl { display:grid; grid-template-columns:1fr auto; margin:14px 0 0; border-top:1px solid var(--line); padding-top:10px; }
+  dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+  #banner { border:2px solid var(--gold); text-align:center; font-size:1.3rem; font-weight:700; color:var(--gold); margin-top:16px; }
+  .row { margin-bottom:12px; }
+  .row .head { display:flex; justify-content:space-between; gap:12px; }
+  .track { height:18px; background:var(--bg); border:1px solid var(--line); border-radius:5px; overflow:hidden; }
+  .fill { height:100%; width:0; background:#6f6246; transition:width .2s; }
+  .fill.win { background:var(--gold); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Cost per success</h1>
+  <p>A model that is cheaper per token can still cost more per finished task if it fails more often or burns more tokens.</p>
+  <p class="muted">Preset prices and FrontierCode 2.0 Main success rates: Anthropic launch post, Dec 21 2026
+    (<a href="https://www.anthropic.com/claude-opus-5-6-and-sonnet-5-6">source</a>).
+    <span class="tag">DEMO DATA</span> Token counts are made-up samples, not benchmark measurements. Enter your own.</p>
+
+  <div class="cards" id="cards"></div>
+
+  <div class="box" id="banner" role="status" aria-live="polite"></div>
+
+  <section class="box">
+    <h2>Expected cost per success (lower is better)</h2>
+    <div id="bars"></div>
+  </section>
+
+  <section class="box">
+    <h2>Break-even success rate</h2>
+    <p id="breakeven" style="margin:0"></p>
+  </section>
+
+  <p class="muted">Cost per attempt = input_tokens / 1e6 × input_price + output_tokens / 1e6 × output_price.<br>
+    Cost per success = cost per attempt / success rate.<br>
+    Assumes independent retries until one succeeds, the same average cost for every attempt, and that you can tell when an attempt failed.
+    Benchmark success rates may not match your tasks.</p>
+</main>
+
+<script>
+"use strict";
+const MODELS = [
+  { name: "Claude Opus 5.6",   input_price: 4, output_price: 20, success: 57.6, input_tokens: 200000, output_tokens: 20000 },
+  { name: "Claude Sonnet 5.6", input_price: 2, output_price: 10, success: 52.1, input_tokens: 200000, output_tokens: 20000 },
+];
+const FIELDS = [
+  ["input_price",   "Input price ($ / M tokens)"],
+  ["output_price",  "Output price ($ / M tokens)"],
+  ["success",       "Success rate (%)"],
+  ["input_tokens",  "Input tokens / attempt", true],
+  ["output_tokens", "Output tokens / attempt", true],
+];
+const $ = id => document.getElementById(id);
+const money = v => v === Infinity ? "never" : "$" + v.toLocaleString("en-US", { minimumFractionDigits: 4, maximumFractionDigits: 4 });
+const close = (a, b) => a === b || (Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b)));
+
+$("cards").innerHTML = MODELS.map((m, i) => `
+  <section class="box">
+    <h2>${m.name}</h2>
+    ${FIELDS.map(([key, label, demo]) => `
+    <label for="${key}-${i}"><span>${label}${demo ? ' <span class="tag">DEMO DATA</span>' : ""}</span>
+      <input id="${key}-${i}" type="number" min="0" ${key === "success" ? 'max="100"' : ""} step="any" value="${m[key]}" required></label>`).join("")}
+    <dl>
+      <dt>Cost per attempt</dt><dd id="attempt-${i}"></dd>
+      <dt>Cost per success</dt><dd id="per-${i}"></dd>
+    </dl>
+  </section>`).join("");
+
+function read(i) {
+  const m = { name: MODELS[i].name };
+  for (const [key] of FIELDS) {
+    const raw = $(`${key}-${i}`).value.trim();
+    const v = raw === "" ? NaN : Number(raw);
+    if (!Number.isFinite(v) || v < 0 || (key === "success" && v > 100)) return null;
+    m[key] = v;
+  }
+  m.attempt = m.input_tokens / 1e6 * m.input_price + m.output_tokens / 1e6 * m.output_price;
+  m.per = m.success === 0 ? Infinity : m.attempt / (m.success / 100);
+  return m;
+}
+
+function update() {
+  const models = MODELS.map((_, i) => read(i));
+  models.forEach((m, i) => {
+    $(`attempt-${i}`).textContent = m ? money(m.attempt) : "–";
+    $(`per-${i}`).textContent = m ? money(m.per) : "–";
+  });
+  if (models.includes(null)) {
+    $("banner").textContent = "Fill every field with a number of 0 or more (success: 0 to 100).";
+    $("bars").textContent = "";
+    $("breakeven").textContent = "";
+    return;
+  }
+
+  const [a, b] = models;
+  const best = close(a.per, b.per) ? null : (a.per < b.per ? a : b);
+  if (!best) {
+    $("banner").textContent = "Tie on expected cost per success";
+  } else {
+    const loser = best === a ? b : a;
+    const saving = loser.per === Infinity || loser.per === 0 ? "" :
+      `, ${((1 - best.per / loser.per) * 100).toFixed(1)}% less than ${loser.name}`;
+    $("banner").textContent = `${best.name} wins: ${money(best.per)} per success${saving}`;
+  }
+
+  const max = Math.max(0, ...models.map(m => m.per).filter(Number.isFinite));
+  $("bars").innerHTML = models.map(m => {
+    const width = m.per === Infinity ? 100 : (max ? m.per / max * 100 : 0);
+    return `<div class="row"><div class="head"><span>${m.name}</span><span>${money(m.per)}</span></div>
+      <div class="track"><div class="fill${m === best ? " win" : ""}" style="width:${width}%"></div></div></div>`;
+  }).join("");
+
+  const [cheap, other] = a.attempt <= b.attempt ? [a, b] : [b, a];
+  if (close(cheap.attempt, other.attempt)) {
+    $("breakeven").textContent = "Both attempts cost the same, so the higher success rate wins.";
+  } else {
+    const rate = other.success * cheap.attempt / other.attempt;
+    const status = close(cheap.success, rate) ? "exactly at break-even" : (cheap.success > rate ? "above it, so it wins" : "below it, so it loses");
+    $("breakeven").textContent = `${cheap.name} is cheaper per attempt. It needs more than ${rate.toFixed(2)}% success to beat ${other.name}. At ${cheap.success}%, it is ${status}.`;
+  }
+}
+
+document.addEventListener("input", update);
+update();
+</script>
+</body>
+</html>
